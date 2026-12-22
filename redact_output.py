@@ -50,7 +50,8 @@ _AWG_INIT = re.compile(r'<b\s+0x[a-fA-F0-9]{20,}>')
 
 # AmneziaWG obfuscation params — reveal handshake fingerprint
 _AWG_PARAMS = re.compile(
-    r'^(Jc|Jmin|Jmax|S1|S2|H1|H2|H3|H4)(\s*=\s*)\d+',
+    # An MCP result holds the config inside a JSON string, where a line break is the two characters \\n.
+    r'(?:^|(?<=\\n))(Jc|Jmin|Jmax|S[1-4]|H[1-4])(\s*=\s*)\d+(?:-\d+)?',
     re.MULTILINE,
 )
 
@@ -86,9 +87,9 @@ _PYTEST_WHERE = re.compile(
 )
 
 # WireGuard / NaCl base64 keys. Anchored to the field name: a bare 44-char
-# base64 run is any base64, not a key.
+# base64 run is any base64, not a key. HeaderProtectionKey is AmneziaWG 3.1.
 _WG_KEY = re.compile(
-    r'((?:Private|Public|Preshared|Peer)Key\s*=\s*)[A-Za-z0-9+/]{43}=',
+    r'((?:(?:Private|Public|Preshared|Peer|HeaderProtection)Key\s*=|header protection key\s*:)\s*)[A-Za-z0-9+/]{43}=',
     re.IGNORECASE,
 )
 
@@ -598,7 +599,11 @@ _MUST_CUT = [
     ('putty_ppk', "Private-Lines: 2\nAAAAgQCabcdefghijklmnop\nQQQQbbbbccccddddeeee\n"),
     ('awg_init', "I1 = <b 0x52454347abcdef0123456789abcdef>"),
     ('awg_params', "Jc = 5\nJmin = 10\nS1 = 37"),
+    ('awg_params', "S3 = 41\nS4 = 19\nH1 = 1000000-1000999"),
+    ('awg_params', '{"stdout": "[Interface]\\nJc = 5\\nH2 = 2000000-2000999\\n"}'),
     ('wg_key', "PresharedKey = AbCdEf0123456789ghijklmnopqrstuvwxyzABCDEFG="),
+    ('wg_key', "HeaderProtection" + "Key = " + "Bc3" * 14 + "D="),
+    ('wg_key', "  header protection key: " + "Bc3" * 14 + "D="),
     ('hash', "root:$2b$12$AbCdEf0123456789ghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ:0:0"),
     ('docker_auth', '{"auths":{"registry.local":{"auth":"dXNlcjpteXBhc3N3b3JkMTIzNDU2"}}}'),
     ('k8s_key_data', "    client-key-data: LS0tLS1CRUdJTiBSU0EgUFJJVkFURSBLRVktLS0tLQo="),
@@ -662,6 +667,9 @@ _MUST_CUT += [
 
 # Ordinary output that must come back byte-identical under the default rules.
 _MUST_KEEP = [
+    "press the key S3 = the third switch",
+    "the header protection key: see the manual",
+    "rows H1 = 5 are counted in the loop",
     "\x1b[32mOK\x1b[0m done\r\n",
     "50%\r60%\r100%",
     "E       assert 'expected' == 'actual'",
@@ -859,14 +867,6 @@ def self_check() -> int:
         if not _same_shape(shape, out) or _LEAK[9:] in json.dumps(out):
             bad.append(f"response shape broken or not redacted: {json.dumps(out)[:80]}")
 
-    for line in bad:
-        print(line)
-    print(f"{len(_MUST_CUT)} secrets, {len(_MUST_KEEP)} clean samples, "
-          f"{len(_OPTIN_CUT)} opt-in, {len(bad)} failures")
-    return 1 if bad else 0
-
-
-def list_rules() -> int:
     codex = {"turn_id": "t", "tool_name": "Bash", "tool_response": _LEAK}
     if hook_output(codex, _LEAK) is not None:
         bad.append("codex: clean output must give no reply")
@@ -877,20 +877,20 @@ def list_rules() -> int:
     if "updatedMCPToolOutput" not in mcp["hookSpecificOutput"]:
         bad.append("codex: MCP output must be replaced")
 
+    for line in bad:
+        print(line)
+    print(f"{len(_MUST_CUT)} secrets, {len(_MUST_KEEP)} clean samples, "
+          f"{len(_OPTIN_CUT)} opt-in, {len(bad)} failures")
+    return 1 if bad else 0
+
+
+def list_rules() -> int:
     active = {rule.name for rule in active_rules(load_config())}
     for rule in _RULES:
         print(f"{'on ' if rule.name in active else 'off'}  {rule.name}")
     return 0
 
 
-def main() -> None:
-    data = json.load(sys.stdin)
-    if data.get("tool_name") in _SKIP_TOOLS:
-        return
-    config = load_config()
-    command = (data.get("tool_input") or {}).get("command")
-    dump = isinstance(command, str) and _dumps_env(command)
-    rules, allow = active_rules(config, dump), allow_patterns(config)
 def hook_output(data, updated):
     if "turn_id" not in data:
         return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": updated}}
@@ -904,6 +904,14 @@ def hook_output(data, updated):
     return {"decision": "block", "reason": "The output held secrets. Redacted copy:\n" + text}
 
 
+def main() -> None:
+    data = json.load(sys.stdin)
+    if data.get("tool_name") in _SKIP_TOOLS:
+        return
+    config = load_config()
+    command = (data.get("tool_input") or {}).get("command")
+    dump = isinstance(command, str) and _dumps_env(command)
+    rules, allow = active_rules(config, dump), allow_patterns(config)
     exact = exact_rule(load_secrets())
     if exact:
         rules = (exact,) + rules
