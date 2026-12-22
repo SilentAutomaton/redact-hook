@@ -867,6 +867,16 @@ def self_check() -> int:
 
 
 def list_rules() -> int:
+    codex = {"turn_id": "t", "tool_name": "Bash", "tool_response": _LEAK}
+    if hook_output(codex, _LEAK) is not None:
+        bad.append("codex: clean output must give no reply")
+    blocked = hook_output(codex, redact_regex(_LEAK))
+    if blocked.get("decision") != "block" or _LEAK[9:] in blocked["reason"]:
+        bad.append("codex: shell output with a secret must be blocked")
+    mcp = hook_output({**codex, "tool_name": "mcp__x__y"}, {"content": []})
+    if "updatedMCPToolOutput" not in mcp["hookSpecificOutput"]:
+        bad.append("codex: MCP output must be replaced")
+
     active = {rule.name for rule in active_rules(load_config())}
     for rule in _RULES:
         print(f"{'on ' if rule.name in active else 'off'}  {rule.name}")
@@ -881,12 +891,27 @@ def main() -> None:
     command = (data.get("tool_input") or {}).get("command")
     dump = isinstance(command, str) and _dumps_env(command)
     rules, allow = active_rules(config, dump), allow_patterns(config)
+def hook_output(data, updated):
+    if "turn_id" not in data:
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": updated}}
+    # Codex rejects unknown keys and can replace only MCP results; any other tool is blocked
+    # and the model gets the redacted copy as the reason.
+    if updated == data.get("tool_response"):
+        return None
+    if str(data.get("tool_name", "")).startswith("mcp__"):
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedMCPToolOutput": updated}}
+    text = updated if isinstance(updated, str) else json.dumps(updated)
+    return {"decision": "block", "reason": "The output held secrets. Redacted copy:\n" + text}
+
+
     exact = exact_rule(load_secrets())
     if exact:
         rules = (exact,) + rules
     mask = (os.environ.get("REDACT_MASK") or config.get("mask", "")) == "partial"
     updated = _redact_tree(data.get("tool_response", ""), lambda text: redact_regex(text, rules, allow, mask))
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput": updated}}))
+    out = hook_output(data, updated)
+    if out:
+        print(json.dumps(out))
 
 
 if __name__ == "__main__":
